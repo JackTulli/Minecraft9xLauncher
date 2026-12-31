@@ -7,7 +7,8 @@ Steps:
   2. Stage the payload tree under .\dist\data\ from the working tree, excluding
      user data (saves, crash-reports, logs, options.txt, etc.).
   3. Copy the freshly-built launcher into the payload.
-  4. Drop the installer exe at .\dist\Minecraft9xLauncher-Setup.exe.
+  4. Drop the installer at .\dist\Minecraft9xLauncher-Setup.exe and its
+     payload at .\dist\Minecraft9xLauncher-Setup.dat. Ship both files.
 
 Usage: .\build-installer.ps1
        .\build-installer.ps1 -NoLauncherRebuild   # skip launcher compile
@@ -94,8 +95,6 @@ foreach ($f in $TopFiles) {
 @'
 version=beta1.7.3
 username=Player
-ram_max_mb=1024
-ram_min_mb=256
 nosound=0
 gl_mode=default
 java=java
@@ -127,15 +126,17 @@ Get-ChildItem $srcRes -Recurse -Force | ForEach-Object {
     }
 }
 
-# -------- 4. pack payload + append to installer.exe --------
+# -------- 4. pack payload next to installer.exe --------
+# Kept out of the exe: XP and 9x cannot start a 1.3 GB program with little RAM.
 $SetupExe = Join-Path $Dist 'Minecraft9xLauncher-Setup.exe'
+$SetupDat = Join-Path $Dist 'Minecraft9xLauncher-Setup.dat'
 Copy-Item (Join-Path $PSScriptRoot 'installer.exe') $SetupExe
 
 $payloadCount = (Get-ChildItem $Payload -Recurse -File).Count
 $payloadBytes = (Get-ChildItem $Payload -Recurse -File | Measure-Object Length -Sum).Sum
 
-Run "Appending payload to installer ($payloadCount files, $('{0:N0}' -f $payloadBytes) bytes)" {
-    $fs = [System.IO.File]::Open($SetupExe, [System.IO.FileMode]::Append)
+Run "Writing installer payload ($payloadCount files, $('{0:N0}' -f $payloadBytes) bytes)" {
+    $fs = [System.IO.File]::Open($SetupDat, [System.IO.FileMode]::Create)
     try {
         $bw = New-Object System.IO.BinaryWriter($fs)
         $archiveStart = $fs.Position
@@ -168,11 +169,12 @@ Run "Appending payload to installer ($payloadCount files, $('{0:N0}' -f $payload
     }
 }
 
-# Clean up the staging directory now that everything is inside the exe.
+# Clean up the staging directory now that everything is packed.
 Remove-Item $Payload -Recurse -Force
 
 # -------- summary --------
-$finalSize = (Get-Item $SetupExe).Length
+$finalSize = (Get-Item $SetupDat).Length
 Write-Host ""
-Write-Host "Setup built (single-file)." -ForegroundColor Green
-Write-Host ("  {0}  ({1:N0} bytes, {2} embedded files)" -f $SetupExe, $finalSize, $payloadCount)
+Write-Host "Setup built. Ship both files together:" -ForegroundColor Green
+Write-Host "  $SetupExe"
+Write-Host ("  {0}  ({1:N0} bytes, {2} embedded files)" -f $SetupDat, $finalSize, $payloadCount)

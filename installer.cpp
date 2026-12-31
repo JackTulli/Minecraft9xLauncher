@@ -101,6 +101,7 @@ static HWND g_hFinTitle, g_hFinBody, g_hFinLaunch, g_hFinJava;
 static char g_installPath[MAX_PATH] = DEFAULT_INSTALL;
 static char g_exeDir[MAX_PATH];          /* directory containing installer.exe */
 static char g_payloadDir[MAX_PATH];      /* g_exeDir + "\\data" (dev mode) */
+static char g_archivePath[MAX_PATH];     /* <setup>.dat, or the exe itself (old layout) */
 static int  g_havePayloadDir  = 0;       /* 1 if data\ exists alongside exe */
 static int  g_haveEmbeddedPayload = 0;   /* 1 if archive footer is appended to .exe */
 static DWORD g_embeddedArchiveLow  = 0;  /* file offset of archive start, low 32 */
@@ -472,9 +473,12 @@ static int CopyTree(const char *srcDir, const char *dstDir) {
     return 1;
 }
 
-/* ---------- embedded payload ----------
+/* ---------- payload archive ----------
 
-   Build-installer.ps1 appends an archive blob after the PE image. Layout:
+   Build-installer.ps1 writes the archive to <setup name>.dat next to the exe.
+   It used to be appended to the exe, but Windows refuses to start a 1.3 GB
+   program on machines with little memory ("not enough memory"). An archive
+   appended to the exe is still accepted. Layout:
 
      entry[0..N-1]:
         u16 pathLen        path uses forward slashes, relative to install dir
@@ -500,8 +504,7 @@ static int Detect64BitSub(DWORD aLo, DWORD aHi, DWORD bLo, DWORD bHi,
     return 1;
 }
 
-static int DetectEmbeddedPayload(void) {
-    char selfPath[MAX_PATH];
+static int DetectPayloadIn(const char *archive) {
     HANDLE h;
     DWORD sizeLow, sizeHigh = 0;
     DWORD startLow, startHigh;
@@ -510,8 +513,7 @@ static int DetectEmbeddedPayload(void) {
     unsigned char footer[SFX_FOOTER_SIZE];
     DWORD fileCount, payloadLow, payloadHigh;
 
-    GetModuleFileNameA(NULL, selfPath, sizeof(selfPath));
-    h = CreateFileA(selfPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+    h = CreateFileA(archive, GENERIC_READ, FILE_SHARE_READ, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
@@ -549,19 +551,32 @@ static int DetectEmbeddedPayload(void) {
     return 1;
 }
 
-static int ExtractFromSelf(const char *installPath) {
+/* Look for <setup name>.dat first, then for an archive inside the exe. */
+static int DetectEmbeddedPayload(void) {
     char selfPath[MAX_PATH];
+    char *dot;
+    GetModuleFileNameA(NULL, selfPath, sizeof(selfPath));
+    CopyField(g_archivePath, sizeof(g_archivePath), selfPath);
+    dot = strrchr(g_archivePath, '.');
+    if (dot && strlen(dot) == 4) {
+        strcpy(dot, ".dat");
+        if (DetectPayloadIn(g_archivePath)) return 1;
+    }
+    CopyField(g_archivePath, sizeof(g_archivePath), selfPath);
+    return DetectPayloadIn(g_archivePath);
+}
+
+static int ExtractArchive(const char *installPath) {
     HANDLE h;
     LONG seekHi;
     DWORD got;
     DWORD i;
 
-    GetModuleFileNameA(NULL, selfPath, sizeof(selfPath));
-    h = CreateFileA(selfPath, GENERIC_READ, FILE_SHARE_READ, NULL,
+    h = CreateFileA(g_archivePath, GENERIC_READ, FILE_SHARE_READ, NULL,
                     OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) {
         CopyField(g_installError, sizeof(g_installError),
-                  "Failed to open installer image for self-extraction.");
+                  "Failed to open the setup data file.");
         return 0;
     }
 
@@ -649,7 +664,13 @@ static int ExtractFromSelf(const char *installPath) {
                               "Archive read error (body).");
                     return 0;
                 }
-                WriteFile(hOut, buf, got, &written, NULL);
+                if (!WriteFile(hOut, buf, got, &written, NULL) || written != got) {
+                    CloseHandle(hOut); CloseHandle(h);
+                    _snprintf(g_installError, sizeof(g_installError),
+                              "Could not write %s (disk full?)", destPath);
+                    g_installError[sizeof(g_installError) - 1] = 0;
+                    return 0;
+                }
                 remaining -= got;
                 if (g_cancel) { CloseHandle(hOut); CloseHandle(h); return 0; }
             }
@@ -672,7 +693,7 @@ static DWORD WINAPI InstallWorker(LPVOID arg) {
     g_totalFiles = 0;
     g_doneFiles  = 0;
     if (g_haveEmbeddedPayload) {
-        ok = ExtractFromSelf(g_installPath);
+        ok = ExtractArchive(g_installPath);
     } else {
         CountFiles(g_payloadDir);
         ok = CopyTree(g_payloadDir, g_installPath);
@@ -1251,8 +1272,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrev, LPSTR cmdLine, int nSho
     if (!g_haveEmbeddedPayload && !g_havePayloadDir) {
         MessageBoxA(NULL,
             "This installer has no payload.\n\n"
-            "Either it wasn't packed correctly during build, or it was "
-            "run as a dev exe without a sibling 'data\\' folder.",
+            "Minecraft9xLauncher-Setup.dat must be in the same folder as "
+            "Minecraft9xLauncher-Setup.exe. Copy both files.",
             APP_NAME " Setup", MB_ICONEXCLAMATION | MB_OK);
         return 1;
     }
