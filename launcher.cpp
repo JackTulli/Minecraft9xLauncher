@@ -1,4 +1,5 @@
 #include <windows.h>
+#include <commdlg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,9 @@
 #define ID_BTN_PLAY          1
 #define ID_CHK_NOSOUND       2
 #define ID_BTN_INSTALL_JAVA  3
+#define ID_BTN_BROWSE_JAVA   4
+#define ID_TIMER_GAME        1
+#define JAVA_OUTPUT_FILE     "java_output.txt"
 #define ID_MENU_INSTALL_BASE 0x4000
 #define MAX_GL_MODES         16
 #define MAX_JAVAS            16
@@ -20,7 +24,8 @@ static HWND    g_hwnd;
 static HWND    g_hButtonPlay, g_hCheckNoSound;
 static HWND    g_hDropdownVersion, g_hTextboxUsername, g_hTextboxRamMax, g_hTextboxRamMin;
 static HWND    g_hDropdownGl;
-static HWND    g_hDropdownJava, g_hButtonInstallJava;
+static HWND    g_hDropdownJava, g_hButtonInstallJava, g_hButtonBrowseJava;
+static HANDLE  g_hGameProcess = NULL;
 static HWND    g_hLabelInfo, g_hLabelVersion, g_hLabelUsername;
 static HWND    g_hLabelRamMax, g_hLabelRamMin, g_hLabelGl, g_hLabelJava, g_hLabelStatus;
 
@@ -204,6 +209,29 @@ static int IsValidRam(const char *r) {
         val = val * 10 + (r[i] - '0');
     }
     return val >= 64 && val <= 8192;
+}
+
+/* Physical memory in MB. GlobalMemoryStatus caps out around 2 GB, which is
+   fine here: we only care about machines with little RAM. */
+static int PhysicalRamMb(void) {
+    MEMORYSTATUS ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    GlobalMemoryStatus(&ms);
+    return (int)((ms.dwTotalPhys + 0xFFFFF) >> 20);
+}
+
+/* First-run heap defaults: half the physical RAM, between 64 and 512 MB. */
+static void SetDefaultRam(void) {
+    int maxMb = PhysicalRamMb() / 2;
+    int minMb;
+    maxMb -= maxMb % 16;
+    if (maxMb < 64)  maxMb = 64;
+    if (maxMb > 512) maxMb = 512;
+    minMb = maxMb / 2;
+    if (minMb < 64)  minMb = 64;
+    sprintf(g_cfgRamMaxMb, "%d", maxMb);
+    sprintf(g_cfgRamMinMb, "%d", minMb);
 }
 
 static int FindVersionIndex(const char *v) {
@@ -436,6 +464,49 @@ static void ScanProgramFilesJava(const char *programFiles) {
     }
 }
 
+/* Try every subfolder of <dir> that looks like a JRE/JDK (jre6, jdk1.6.0_10,
+   j2re1.4.2, java6, ...). Catches runtimes copied over by hand. */
+static void ScanFolderForJavas(const char *dir) {
+    char pattern[MAX_PATH];
+    char candidate[MAX_PATH];
+    WIN32_FIND_DATAA fd;
+    HANDLE h;
+    if (!dir || !dir[0]) return;
+    _snprintf(pattern, sizeof(pattern), "%s\\*", dir);
+    pattern[sizeof(pattern) - 1] = 0;
+    h = FindFirstFileA(pattern, &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (_strnicmp(fd.cFileName, "jre",  3) != 0 &&
+            _strnicmp(fd.cFileName, "jdk",  3) != 0 &&
+            _strnicmp(fd.cFileName, "j2",   2) != 0 &&
+            _strnicmp(fd.cFileName, "java", 4) != 0) continue;
+        _snprintf(candidate, sizeof(candidate), "%s\\%s\\bin\\java.exe",
+                  dir, fd.cFileName);
+        candidate[sizeof(candidate) - 1] = 0;
+        TryAddJava(candidate);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+}
+
+/* Windows 9x has no %ProgramFiles% variable, so ask the registry instead. */
+static int GetProgramFilesFromRegistry(char *out, DWORD cap) {
+    HKEY hKey;
+    DWORD type = 0;
+    DWORD len = cap;
+    LONG r;
+    out[0] = 0;
+    if (RegOpenKeyExA(HKEY_LOCAL_MACHINE,
+                      "SOFTWARE\\Microsoft\\Windows\\CurrentVersion",
+                      0, KEY_READ, &hKey) != ERROR_SUCCESS) return 0;
+    r = RegQueryValueExA(hKey, "ProgramFilesDir", NULL, &type, (LPBYTE)out, &len);
+    RegCloseKey(hKey);
+    if (r != ERROR_SUCCESS || type != REG_SZ) { out[0] = 0; return 0; }
+    out[cap - 1] = 0;
+    return out[0] != 0;
+}
+
 static void DiscoverJavas(void) {
     char env[MAX_PATH];
     DWORD n;
@@ -464,11 +535,18 @@ static void DiscoverJavas(void) {
 
     /* 4. Filesystem scan of Program Files trees. */
     n = GetEnvironmentVariableA("ProgramFiles(x86)", env, sizeof(env));
-    if (n > 0 && n < sizeof(env)) ScanProgramFilesJava(env);
+    if (n > 0 && n < sizeof(env)) { ScanProgramFilesJava(env); ScanFolderForJavas(env); }
     n = GetEnvironmentVariableA("ProgramFiles", env, sizeof(env));
-    if (n > 0 && n < sizeof(env)) ScanProgramFilesJava(env);
+    if (n > 0 && n < sizeof(env)) { ScanProgramFilesJava(env); ScanFolderForJavas(env); }
     n = GetEnvironmentVariableA("ProgramW6432", env, sizeof(env));
-    if (n > 0 && n < sizeof(env)) ScanProgramFilesJava(env);
+    if (n > 0 && n < sizeof(env)) { ScanProgramFilesJava(env); ScanFolderForJavas(env); }
+    if (GetProgramFilesFromRegistry(env, sizeof(env))) {
+        ScanProgramFilesJava(env);
+        ScanFolderForJavas(env);
+    }
+
+    /* 5. Unpacked JREs dropped into resources\jre\. */
+    ScanFolderForJavas("resources\\jre");
 }
 
 static int FindJavaIndex(const char *path) {
@@ -477,6 +555,62 @@ static int FindJavaIndex(const char *path) {
     for (i = 0; i < g_javaCount; i++)
         if (_stricmp(g_javas[i].path, path) == 0) return i;
     return -1;
+}
+
+static void FillJavaDropdown(void) {
+    int i;
+    int jIdx = FindJavaIndex(g_cfgJava);
+    SendMessageA(g_hDropdownJava, CB_RESETCONTENT, 0, 0);
+    for (i = 0; i < g_javaCount; i++)
+        SendMessageA(g_hDropdownJava, CB_ADDSTRING, 0, (LPARAM)g_javas[i].displayName);
+    if (jIdx < 0 && g_javaCount > 0) jIdx = 0;
+    if (jIdx >= 0) SendMessageA(g_hDropdownJava, CB_SETCURSEL, (WPARAM)jIdx, 0);
+}
+
+/* Let the user point at java.exe directly, for JVMs we cannot find. */
+static void BrowseForJava(void) {
+    OPENFILENAMEA ofn;
+    char path[MAX_PATH] = "";
+    char *name;
+    int bits, idx;
+
+    memset(&ofn, 0, sizeof(ofn));
+    ofn.lStructSize = 76;   /* NT4/9x size; those reject the larger 2000+ struct */
+    ofn.hwndOwner   = g_hwnd;
+    ofn.lpstrFilter = "Java (java.exe, javaw.exe)\0java.exe;javaw.exe\0"
+                      "Programs (*.exe)\0*.exe\0";
+    ofn.lpstrFile   = path;
+    ofn.nMaxFile    = sizeof(path);
+    ofn.lpstrTitle  = "Select java.exe";
+    /* NOCHANGEDIR matters: every path in the launcher is relative. */
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (!GetOpenFileNameA(&ofn)) return;
+
+    name = strrchr(path, '\\');
+    name = name ? name + 1 : path;
+    if (_stricmp(name, "javaw.exe") == 0) strcpy(name, "java.exe");
+    if (_stricmp(name, "java.exe") != 0) {
+        MessageBoxA(g_hwnd, "Please select java.exe or javaw.exe (in the JRE's bin folder).",
+                    "Select Java", MB_ICONEXCLAMATION | MB_OK);
+        return;
+    }
+
+    bits = GetExeBitness(path);
+    if (bits != 32) {
+        MessageBoxA(g_hwnd,
+            bits == 64 ? "That is a 64-bit Java. Minecraft needs a 32-bit one here."
+                       : "That java.exe is missing or is not a valid Windows program.",
+            "Select Java", MB_ICONEXCLAMATION | MB_OK);
+        return;
+    }
+
+    if (g_javaCount >= MAX_JAVAS && !JavaAlreadyKnown(path)) g_javaCount--;
+    TryAddJava(path);
+    idx = FindJavaIndex(path);
+    if (idx < 0) idx = g_javaCount - 1;
+    CopyField(g_cfgJava, sizeof(g_cfgJava), g_javas[idx].path);
+    FillJavaDropdown();
+    SetStatus("Java selected. It will be remembered for the next start.");
 }
 
 /* ---------- JRE installer discovery (resources\jre\*.exe / *.msi) ---------- */
@@ -769,8 +903,15 @@ static int CopyGlModeFiles(const char *modeDir, const char *version) {
 /* ---------- settings.txt ---------- */
 
 static void LoadSettings(void) {
-    FILE *fp = fopen("settings.txt", "r");
+    FILE *fp;
     char line[512];
+    char defMax[8], defMin[8];
+
+    SetDefaultRam();
+    CopyField(defMax, sizeof(defMax), g_cfgRamMaxMb);
+    CopyField(defMin, sizeof(defMin), g_cfgRamMinMb);
+
+    fp = fopen("settings.txt", "r");
     if (!fp) return;
     while (fgets(line, sizeof(line), fp)) {
         char *eq;
@@ -792,8 +933,8 @@ static void LoadSettings(void) {
         else if (strcmp(key, "gl_mode")    == 0) CopyField(g_cfgGlMode,    sizeof(g_cfgGlMode),    val);
     }
     fclose(fp);
-    if (!IsValidRam(g_cfgRamMaxMb)) CopyField(g_cfgRamMaxMb, sizeof(g_cfgRamMaxMb), "512");
-    if (!IsValidRam(g_cfgRamMinMb)) CopyField(g_cfgRamMinMb, sizeof(g_cfgRamMinMb), "256");
+    if (!IsValidRam(g_cfgRamMaxMb)) CopyField(g_cfgRamMaxMb, sizeof(g_cfgRamMaxMb), defMax);
+    if (!IsValidRam(g_cfgRamMinMb)) CopyField(g_cfgRamMinMb, sizeof(g_cfgRamMinMb), defMin);
 }
 
 static void SaveSettings(void) {
@@ -875,7 +1016,44 @@ static void Substitute(char *out, size_t outCap, const char *in,
 
 /* ---------- Launch ---------- */
 
-static void LaunchVersion(const char *version, const char *username) {
+/* The LWJGL 2.4 natives of the old versions fail to initialise on Windows 9x
+   ("DLL initialization routine failed"). The 1.6.4 folder carries the 9x build
+   of LWJGL 2.9.3, which works for them too, so use that one if it is there. */
+static void UseWin98Lwjgl(char *classpath, size_t cpCap, char *jvm, size_t jvmCap) {
+    static const char oldCp[] = ";lwjgl.jar;lwjgl_util.jar";
+    static const char newCp[] = ";..\\..\\libraries\\lwjgl-2.9.3-base98.jar"
+                                ";..\\..\\libraries\\lwjgl_util-2.9.3-base98.jar";
+    static const char libPath[] = " -Djava.library.path=..\\1.6.4\\natives";
+    char *p;
+
+    if (!(GetVersion() & 0x80000000UL)) return;   /* NT family */
+    p = strstr(classpath, oldCp);
+    if (!p || p[sizeof(oldCp) - 1] != 0) return;
+    if (GetFileAttributesA("resources\\versions\\1.6.4\\natives\\lwjgl.dll")
+            == INVALID_FILE_ATTRIBUTES) return;
+    if (GetFileAttributesA("resources\\libraries\\lwjgl-2.9.3-base98.jar")
+            == INVALID_FILE_ATTRIBUTES) return;
+    if ((size_t)(p - classpath) + sizeof(newCp) > cpCap) return;
+    if (strlen(jvm) + sizeof(libPath) > jvmCap) return;
+    strcpy(p, newCp);
+    strcat(jvm, libPath);
+}
+
+/* Prefer javaw.exe next to the selected java.exe. java.exe is a console
+   program, so on 9x it needs an MS-DOS window, which fails with "not enough
+   memory" on some setups. */
+static void PickJavaBinary(char *out, size_t cap) {
+    char *name;
+    CopyField(out, cap, g_cfgJava);
+    name = strrchr(out, '\\');
+    if (!name || _stricmp(name + 1, "java.exe") != 0) return;
+    if (strlen(out) + 2 > cap) return;
+    strcpy(name + 1, "javaw.exe");
+    if (GetFileAttributesA(out) == INVALID_FILE_ATTRIBUTES)
+        strcpy(name + 1, "java.exe");
+}
+
+static int LaunchVersion(const char *version, const char *username) {
     char mainClass[256] = "";
     char jvmArgs[4096]  = "";
     char *classpath = (char *)malloc(MAX_CLASSPATH);
@@ -888,8 +1066,12 @@ static void LaunchVersion(const char *version, const char *username) {
     char uuid[37];
     STARTUPINFOA si;
     PROCESS_INFORMATION pi;
+    SECURITY_ATTRIBUTES sa;
+    HANDLE hOut;
+    char javaExe[MAX_PATH];
+    int launched = 0;
 
-    if (!classpath) { LogError("Out of memory (classpath)"); return; }
+    if (!classpath) { LogError("Out of memory (classpath)"); return 0; }
 
     if (!ReadLaunchIni(version, mainClass, sizeof(mainClass),
                        jvmArgs, sizeof(jvmArgs),
@@ -900,7 +1082,28 @@ static void LaunchVersion(const char *version, const char *username) {
         MessageBoxA(g_hwnd, err, "Error", MB_ICONEXCLAMATION | MB_OK);
         LogError(err);
         free(classpath);
-        return;
+        return 0;
+    }
+
+    /* The game jar is always the first classpath entry. It is not shipped. */
+    {
+        char jar[MAX_PATH];
+        char jarPath[MAX_PATH * 2];
+        char *semi;
+        CopyField(jar, sizeof(jar), classpath);
+        semi = strchr(jar, ';');
+        if (semi) *semi = 0;
+        sprintf(jarPath, "resources\\versions\\%s\\%s", version, jar);
+        if (GetFileAttributesA(jarPath) == INVALID_FILE_ATTRIBUTES) {
+            char err[MAX_PATH * 2 + 160];
+            sprintf(err, "%s is missing.\n\nMinecraft itself is not included. Copy the "
+                    "client jar of your own %s copy there and try again.",
+                    jarPath, version);
+            MessageBoxA(g_hwnd, err, "Minecraft jar missing", MB_ICONEXCLAMATION | MB_OK);
+            LogError(err);
+            free(classpath);
+            return 0;
+        }
     }
 
     OfflineUUID(username, uuid);
@@ -910,12 +1113,14 @@ static void LaunchVersion(const char *version, const char *username) {
     if (!cpS || !cmd) {
         LogError("Out of memory");
         free(classpath); free(cpS); free(cmd);
-        return;
+        return 0;
     }
 
     Substitute(jvmS,  sizeof(jvmS),  jvmArgs,   username, uuid);
     Substitute(cpS,   MAX_CLASSPATH, classpath, username, uuid);
     Substitute(gameS, sizeof(gameS), gameArgs,  username, uuid);
+
+    UseWin98Lwjgl(cpS, MAX_CLASSPATH, jvmS, sizeof(jvmS));
 
     if (g_cfgNoSound) {
         const char *flag = " -Dorg.lwjgl.openal.libname=disabled";
@@ -969,6 +1174,8 @@ static void LaunchVersion(const char *version, const char *username) {
     GetCurrentDirectoryA(sizeof(workDir), workDir);
     sprintf(fullWorkDir, "%s\\resources\\versions\\%s", workDir, version);
 
+    PickJavaBinary(javaExe, sizeof(javaExe));
+
     /* Route HTTP through Betacraft's proxy for every version. Beta- and
        alpha-era Minecraft fetches sounds from the dead s3.amazonaws.com/
        MinecraftResources/ bucket; Betacraft mirrors it. The mock login
@@ -978,31 +1185,82 @@ static void LaunchVersion(const char *version, const char *username) {
               "\"%s\" -Dhttp.proxyHost=betacraft.uk -Dhttp.proxyPort=80 "
               "-Dhttp.nonProxyHosts=\"localhost|127.*\" "
               "%s -cp \"%s\" %s %s",
-              g_cfgJava, jvmS, cpS, mainClass, gameS);
+              javaExe, jvmS, cpS, mainClass, gameS);
     cmd[MAX_LAUNCH_CMD - 1] = 0;
 
     memset(&si, 0, sizeof(si));
     memset(&pi, 0, sizeof(pi));
     si.cb = sizeof(si);
 
-    if (!CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, fullWorkDir, &si, &pi)) {
+    memset(&sa, 0, sizeof(sa));
+    sa.nLength = sizeof(sa);
+    sa.bInheritHandle = TRUE;
+    hOut = CreateFileA(JAVA_OUTPUT_FILE, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                       &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hOut != INVALID_HANDLE_VALUE) {
+        si.dwFlags   |= STARTF_USESTDHANDLES;
+        si.hStdInput  = INVALID_HANDLE_VALUE;
+        si.hStdOutput = hOut;
+        si.hStdError  = hOut;
+    }
+
+    if (!CreateProcessA(NULL, cmd, NULL, NULL, hOut != INVALID_HANDLE_VALUE, 0, NULL, fullWorkDir, &si, &pi)) {
         char errMsg[256];
         sprintf(errMsg, "Failed to launch Java (error %lu). Check 'java' path in settings.txt.",
                 GetLastError());
         MessageBoxA(g_hwnd, errMsg, "Launch Failed", MB_ICONEXCLAMATION | MB_OK);
         LogError(errMsg);
     } else {
-        CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
+        if (g_hGameProcess) CloseHandle(g_hGameProcess);
+        g_hGameProcess = pi.hProcess;
+        SetTimer(g_hwnd, ID_TIMER_GAME, 1000, NULL);
+        launched = 1;
     }
+    if (hOut != INVALID_HANDLE_VALUE) CloseHandle(hOut);
 
     EnvRestoreAll();
 
     free(classpath); free(cpS); free(cmd);
+    return launched;
 }
 
 static void SetStatus(const char *msg) {
     if (g_hLabelStatus) SetWindowTextA(g_hLabelStatus, msg);
+}
+
+/* Timer callback: tell the user when Java exits with an error, since there
+   is no console window to read it from. */
+static void CheckGameProcess(void) {
+    DWORD code = 0;
+    char tail[1025];
+    char msg[1400];
+    FILE *fp;
+    size_t n = 0;
+    long size;
+
+    if (!g_hGameProcess) { KillTimer(g_hwnd, ID_TIMER_GAME); return; }
+    if (WaitForSingleObject(g_hGameProcess, 0) != WAIT_OBJECT_0) return;
+    GetExitCodeProcess(g_hGameProcess, &code);
+    CloseHandle(g_hGameProcess);
+    g_hGameProcess = NULL;
+    KillTimer(g_hwnd, ID_TIMER_GAME);
+
+    if (code == 0) { SetStatus("Minecraft closed."); return; }
+
+    fp = fopen(JAVA_OUTPUT_FILE, "rb");
+    if (fp) {
+        fseek(fp, 0, SEEK_END);
+        size = ftell(fp);
+        fseek(fp, size > 1024 ? size - 1024 : 0, SEEK_SET);
+        n = fread(tail, 1, 1024, fp);
+        fclose(fp);
+    }
+    tail[n] = 0;
+    sprintf(msg, "Java exited with code %lu. Full output: %s\n\n%s",
+            code, JAVA_OUTPUT_FILE, tail);
+    SetStatus("Minecraft did not exit cleanly. See " JAVA_OUTPUT_FILE ".");
+    MessageBoxA(g_hwnd, msg, "Minecraft stopped", MB_ICONEXCLAMATION | MB_OK);
 }
 
 static int Atoi(const char *s) {
@@ -1041,6 +1299,17 @@ static void OnPlayClicked(void) {
         return;
     }
 
+    {
+        int phys = PhysicalRamMb();
+        if (phys < 2000 && Atoi(ramMax) >= phys) {
+            char warn[200];
+            sprintf(warn, "Max RAM is %s MB but this PC only has %d MB. "
+                    "Java will probably fail to start.\n\nLaunch anyway?", ramMax, phys);
+            if (MessageBoxA(g_hwnd, warn, "Not enough RAM",
+                            MB_ICONQUESTION | MB_YESNO) != IDYES) return;
+        }
+    }
+
     idx = (int)SendMessageA(g_hDropdownVersion, CB_GETCURSEL, 0, 0);
     if (idx < 0 || idx >= kVersionCount) return;
     version = kVersions[idx];
@@ -1058,7 +1327,8 @@ static void OnPlayClicked(void) {
         if (jIdx < 0 || jIdx >= g_javaCount) {
             MessageBoxA(g_hwnd,
                 "No 32-bit Java is selected. Click \"Install Java...\" to install "
-                "one from resources\\jre\\, then restart the launcher.",
+                "one from resources\\jre\\ and restart the launcher, or "
+                "\"Browse...\" to select a java.exe yourself.",
                 "Java Required", MB_ICONEXCLAMATION | MB_OK);
             return;
         }
@@ -1077,7 +1347,10 @@ static void OnPlayClicked(void) {
             g_glModes[FindGlModeIndex(g_cfgGlMode)].name);
     SetStatus(status);
 
-    LaunchVersion(version, username);
+    if (!LaunchVersion(version, username)) {
+        SetStatus("Launch failed.");
+        return;
+    }
 
     sprintf(status, "Launched %s. Watch for the Minecraft window.", version);
     SetStatus(status);
@@ -1099,12 +1372,18 @@ LRESULT CALLBACK WindowProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) 
                 OnPlayClicked();
             } else if (id == ID_BTN_INSTALL_JAVA) {
                 ShowInstallJavaMenu();
+            } else if (id == ID_BTN_BROWSE_JAVA) {
+                BrowseForJava();
             } else if (id >= ID_MENU_INSTALL_BASE
                     && id < ID_MENU_INSTALL_BASE + MAX_JRE_INSTALLERS) {
                 RunJreInstaller(id - ID_MENU_INSTALL_BASE);
             }
             return 0;
         }
+
+        case WM_TIMER:
+            if (wParam == ID_TIMER_GAME) CheckGameProcess();
+            return 0;
 
         case WM_ERASEBKGND:
             return 1;
@@ -1287,14 +1566,12 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     g_hDropdownJava = CreateWindowA("COMBOBOX", "",
         CBS_DROPDOWNLIST | WS_TABSTOP | WS_VISIBLE | WS_CHILD | WS_VSCROLL,
-        100, 320, 320, 220, g_hwnd, NULL, hInstance, NULL);
-    for (i = 0; i < g_javaCount; i++)
-        SendMessageA(g_hDropdownJava, CB_ADDSTRING, 0, (LPARAM)g_javas[i].displayName);
-    {
-        int jIdx = FindJavaIndex(g_cfgJava);
-        if (jIdx < 0 && g_javaCount > 0) jIdx = 0;
-        if (jIdx >= 0) SendMessageA(g_hDropdownJava, CB_SETCURSEL, (WPARAM)jIdx, 0);
-    }
+        100, 320, 235, 220, g_hwnd, NULL, hInstance, NULL);
+    FillJavaDropdown();
+
+    g_hButtonBrowseJava = CreateWindowA("BUTTON", "Browse...",
+        WS_TABSTOP | WS_VISIBLE | WS_CHILD,
+        342, 318, 78, 24, g_hwnd, (HMENU)ID_BTN_BROWSE_JAVA, hInstance, NULL);
 
     g_hButtonInstallJava = CreateWindowA("BUTTON", "Install Java...",
         WS_TABSTOP | WS_VISIBLE | WS_CHILD,
@@ -1307,8 +1584,8 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLine
 
     if (g_javaCount == 0) {
         SetWindowTextA(g_hLabelStatus,
-            "No 32-bit Java detected. Click \"Install Java...\" to install one, "
-            "then restart the launcher. Minecraft will not launch without a "
+            "No 32-bit Java detected. Click \"Install Java...\" to install one "
+            "and restart the launcher, or \"Browse...\" to pick java.exe. Minecraft will not launch without a "
             "32-bit JRE.");
     }
 

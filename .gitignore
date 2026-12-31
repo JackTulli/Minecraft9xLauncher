@@ -41,3 +41,8 @@
 # Launcher runtime artifacts
 log.txt
 run.bat
+java_output.txt
+
+# Minecraft client jars (bring your own)
+resources/versions/*/minecraft.jar
+resources/versions/*/1.*.jar
